@@ -1,0 +1,31 @@
+# meifa_jilu systemd 服务
+# 安装位置：/etc/systemd/system/salon.service（setup.sh 会自动复制）
+# 常用命令：
+#   systemctl status salon      查看状态
+#   systemctl restart salon     重启
+#   journalctl -u salon -f      实时查看日志
+
+[Unit]
+Description=meifa_jilu salon bookkeeping (waitress)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=salon
+Group=salon
+WorkingDirectory=/opt/meifa_jilu
+EnvironmentFile=/etc/salon.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/meifa_jilu/.venv/bin/waitress-serve --listen=127.0.0.1:8000 wsgi:app
+Restart=always
+RestartSec=3
+
+# 基本安全加固（ProtectSystem=full：/usr、/boot、/etc 只读，/opt 仍可写）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

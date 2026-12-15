@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>美丽世界 · 美发业绩系统</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form class="login-card" id="login-form">
+    <div class="brand-big">美丽世界</div>
+    <div class="muted" id="login-sub">美发业绩系统 · 请登录</div>
+    <label>用户名<input name="username" autocomplete="username" required></label>
+    <label>密码<input name="password" type="password" autocomplete="current-password" required></label>
+    <button class="btn primary" type="submit" id="login-btn">登录</button>
+    <div class="error" id="login-err"></div>
+  </form>
+</div>
+
+<div id="shell" class="hidden">
+  <header class="top">
+    <div class="brand">美丽世界 <span>美发业绩</span></div>
+    <nav id="nav">
+      <a href="#/new">开单</a>
+      <a href="#/tickets">单子</a>
+      <a href="#/dashboard">看板</a>
+      <a href="#/payroll">工资</a>
+      <a href="#/employees">员工</a>
+      <a href="#/products">产品</a>
+    </nav>
+    <div class="user"><span id="who"></span><button class="link" id="logout">退出</button></div>
+  </header>
+  <main id="view"></main>
+</div>
+
+<div id="modal" class="modal hidden"><div class="modal-card"><button class="x" id="modal-x">×</button><div id="modal-body"></div></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
