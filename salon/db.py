@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS stock_logs (
 
 CREATE TABLE IF NOT EXISTS tickets (
     id               INTEGER PRIMARY KEY,
-    ticket_no        TEXT NOT NULL UNIQUE,
+    ticket_no        TEXT NOT NULL,
     biz_date         TEXT NOT NULL,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
@@ -83,9 +83,23 @@ CREATE TABLE IF NOT EXISTS tickets (
     gender           TEXT CHECK (gender IN ('M', 'F')),
     pay_card         INTEGER NOT NULL DEFAULT 0,
     pay_cash         INTEGER NOT NULL DEFAULT 0,
-    note             TEXT
+    note             TEXT,
+    deleted_at       TEXT              -- 软删除：有值 = 已删除，不算业绩
 );
 CREATE INDEX IF NOT EXISTS idx_tickets_date ON tickets(biz_date);
+-- 单号只在「没删除」的单子里不能重复
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_no_active ON tickets(ticket_no) WHERE deleted_at IS NULL;
+
+-- 单子操作记录：新建 / 修改 / 删除 / 恢复
+CREATE TABLE IF NOT EXISTS ticket_logs (
+    id          INTEGER PRIMARY KEY,
+    ticket_id   INTEGER NOT NULL REFERENCES tickets(id),
+    action      TEXT NOT NULL CHECK (action IN ('create', 'update', 'delete', 'restore')),
+    detail      TEXT NOT NULL DEFAULT '',
+    username    TEXT,
+    created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_logs ON ticket_logs(ticket_id, id);
 
 CREATE TABLE IF NOT EXISTS ticket_items (
     id         INTEGER PRIMARY KEY,
@@ -152,6 +166,48 @@ def close_db(_exc=None):
         db.close()
 
 
+SCHEMA_VERSION = 2
+
+# v1 -> v2：tickets 加 deleted_at（软删除），单号唯一改成「只在没删除的单子里唯一」。
+# SQLite 改不了列约束，只能新建表、拷数据、换名字（官方推荐做法）。
+MIGRATE_V2 = """
+PRAGMA foreign_keys = OFF;
+BEGIN;
+CREATE TABLE tickets_v2 (
+    id               INTEGER PRIMARY KEY,
+    ticket_no        TEXT NOT NULL,
+    biz_date         TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    head_employee_id INTEGER REFERENCES employees(id),
+    head_category    TEXT CHECK (head_category IN ('cut', 'perm', 'dye', 'wash')),
+    is_regular       INTEGER NOT NULL DEFAULT 0,
+    gender           TEXT CHECK (gender IN ('M', 'F')),
+    pay_card         INTEGER NOT NULL DEFAULT 0,
+    pay_cash         INTEGER NOT NULL DEFAULT 0,
+    note             TEXT,
+    deleted_at       TEXT
+);
+INSERT INTO tickets_v2 (id, ticket_no, biz_date, created_at, updated_at, head_employee_id,
+    head_category, is_regular, gender, pay_card, pay_cash, note)
+SELECT id, ticket_no, biz_date, created_at, updated_at, head_employee_id,
+    head_category, is_regular, gender, pay_card, pay_cash, note FROM tickets;
+DROP TABLE tickets;
+ALTER TABLE tickets_v2 RENAME TO tickets;
+COMMIT;
+PRAGMA foreign_keys = ON;
+"""
+
+
+def _columns(conn, table) -> set:
+    return {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def init_schema(conn: sqlite3.Connection):
+    """建表；旧数据库自动升级，数据保留。"""
+    cols = _columns(conn, "tickets")
+    if cols and "deleted_at" not in cols:
+        conn.executescript(MIGRATE_V2)
     conn.executescript(SCHEMA)
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     conn.commit()

@@ -27,7 +27,7 @@ async function api(path, opts = {}) {
   });
   if (res.status === 401 && path !== '/login') { showLogin(); throw new Error('请先登录'); }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || '出错了');
+  if (!res.ok) { const err = new Error(data.error || '出错了'); err.status = res.status; err.data = data; throw err; }
   return data;
 }
 
@@ -104,11 +104,11 @@ async function boot() {
 function blankPerson() { return { employee_id: '', amounts: {}, touched: {} }; }
 function newTicketState() {
   return {
-    id: null, ticket_no: '', biz_date: today(), is_regular: false, gender: '', note: '',
+    id: null, ticket_no: '', biz_date: today(), is_regular: null, gender: '', note: '',
     items: [{ category: 'cut', amount: '' }],
     stylists: [blankPerson()], assistants: [blankPerson()],
     head_employee_id: '', head_category: '',
-    products: [], cards: [], pay_card: '', pay_cash: '', cashTouched: false,
+    products: [], cards: [], pay_card: '', pay_cash: '', cashTouched: false, errors: [],
   };
 }
 function stateFromTicket(t) {
@@ -183,12 +183,12 @@ function renderTicketForm(view, S) {
   view.innerHTML = `
   <h1>${S.id ? '修改单子 ' + esc(S.ticket_no) : '开单'} ${S.id ? '<a class="btn sm" href="#/new">新开一张</a>' : ''}</h1>
   <div class="card"><div class="row">
-    <label>单号<input data-f="ticket_no" value="${esc(S.ticket_no)}" placeholder="例 0019026" style="width:140px"></label>
-    <label>日期<input type="date" data-f="biz_date" value="${esc(S.biz_date)}"></label>
-    <label>新 / 熟（指定）<div class="seg">
-      <button data-set="is_regular" data-v="0" class="${!S.is_regular ? 'on' : ''}">新客</button>
-      <button data-set="is_regular" data-v="1" class="${S.is_regular ? 'on' : ''}">熟客·指定</button></div></label>
-    <label>男 / 女<div class="seg">
+    <label><span class="req">单号</span><input data-f="ticket_no" value="${esc(S.ticket_no)}" placeholder="例 0019026" style="width:140px"></label>
+    <label><span class="req">日期</span><input type="date" data-f="biz_date" value="${esc(S.biz_date)}" max="${today()}"></label>
+    <label><span class="${S.items.length ? 'req' : ''}">新 / 熟（指定）</span><div class="seg">
+      <button data-set="is_regular" data-v="0" class="${S.is_regular === false ? 'on' : ''}">新客</button>
+      <button data-set="is_regular" data-v="1" class="${S.is_regular === true ? 'on' : ''}">熟客·指定</button></div></label>
+    <label><span class="${S.items.length ? 'req' : ''}">男 / 女</span><div class="seg">
       <button data-set="gender" data-v="M" class="${S.gender === 'M' ? 'on' : ''}">男</button>
       <button data-set="gender" data-v="F" class="${S.gender === 'F' ? 'on' : ''}">女</button></div></label>
     <label style="flex:1">备注<input data-f="note" value="${esc(S.note)}"></label>
@@ -206,13 +206,13 @@ function renderTicketForm(view, S) {
         <div class="hint" style="margin-top:6px">洗剪吹算「剪发」；只洗吹算「洗吹」。填实际收的钱。</div>
       </div>
       <div class="card">
-        <h2>人数记给</h2>
+        <h2><span class="${S.items.length ? 'req' : ''}">人数记给</span></h2>
         <div class="line">
           <select data-f="head_employee_id">${sOpts.length ? sOpts.map((p) => `<option value="${p.employee_id}" ${+p.employee_id === +S.head_employee_id ? 'selected' : ''}>${esc(empName(p.employee_id))}</option>`).join('') : '<option value="">（先选理发师）</option>'}</select>
           <span>记在</span>
-          <select data-f="head_category"><option value="">不计人数</option>${cats.map((c) => `<option value="${c}" ${S.head_category === c ? 'selected' : ''}>${CAT[c]}</option>`).join('')}</select>
+          <select data-f="head_category"><option value="">请选择项目</option>${cats.map((c) => `<option value="${c}" ${S.head_category === c ? 'selected' : ''}>${CAT[c]}</option>`).join('')}</select>
         </div>
-        <div class="hint">一张单子只记 1 个人数。新/熟、男/女也记在这个理发师身上。</div>
+        <div class="hint">一张单子只记 1 个人数，有多个项目时请自己选记在哪一项。新/熟、男/女也记在这个理发师身上。</div>
       </div>
       <div class="card">
         <h2>产品</h2>
@@ -240,7 +240,7 @@ function renderTicketForm(view, S) {
     </div>
     <div>
       <div class="card">
-        <h2>理发师 <span class="muted">（${S.stylists.length} 人）</span></h2>
+        <h2><span class="${S.items.length ? 'req' : ''}">理发师</span> <span class="muted">（${S.stylists.length} 人）</span></h2>
         ${S.stylists.map((_, i) => personBlock(S, 'stylist', i)).join('')}
         <button class="btn sm" data-act="add-person" data-role="stylist">+ 加理发师</button>
       </div>
@@ -248,11 +248,13 @@ function renderTicketForm(view, S) {
         <h2>助理 <span class="muted">（${S.assistants.length} 人）</span></h2>
         ${S.assistants.map((_, i) => personBlock(S, 'assistant', i)).join('')}
         <button class="btn sm" data-act="add-person" data-role="assistant">+ 加助理</button>
-        <div class="hint" style="margin-top:6px">每个人只填他自己做的项目和金额，不做的空着。</div>
+        <div class="hint" style="margin-top:6px">可以没有助理（保存时会提醒一下）。每个人只填他自己做的项目和金额，不做的空着。</div>
       </div>
     </div>
   </div>
 
+  ${S.errors.length ? `<div class="card errbox"><b>还不能保存：</b><ul>${S.errors.map((x) => `<li>${esc(x)}</li>`).join('')}</ul></div>` : ''}
+  ${S.id ? '<div class="card"><h2>操作记录</h2><div id="tlogs" class="muted">加载中…</div></div>' : ''}
   <div class="sum-bar">
     <div>合计 <span class="big" id="sum-total">${money(t.total, false)}</span> 元
       <div class="hint" id="sum-parts">项目 ${money(t.items, false)} · 产品 ${money(t.prods, false)} · 卡 ${money(t.cards, false)}</div></div>
@@ -261,7 +263,7 @@ function renderTicketForm(view, S) {
     <span class="hint">微信/支付宝/团购都算现金</span>
     <span id="sum-diff" class="${diff ? 'diff-bad' : 'diff-ok'}">${diff ? (diff > 0 ? '多了 ' : '还差 ') + money(Math.abs(diff), false) + ' 元' : '✓ 金额对上了'}</span>
     <span class="spacer"></span>
-    ${S.id ? '<button class="btn danger" data-act="delete">删除这张单子</button>' : ''}
+    ${S.id ? '<button class="btn danger" data-act="delete">删除</button>' : ''}
     <button class="btn primary" data-act="save">${S.id ? '保存修改' : '保存单子'}</button>
   </div>`;
 }
@@ -282,12 +284,14 @@ function payloadFromState(S) {
     if (!p.employee_id) return;
     itemCats(S).forEach((c) => { const a = cents(p.amounts[c]); if (a) credits.push({ employee_id: +p.employee_id, category: c, amount: a }); });
   });
+  const ids = (list) => list.map((p) => +p.employee_id).filter(Boolean);
   return {
     ticket_no: S.ticket_no.trim(), biz_date: S.biz_date, is_regular: S.is_regular, gender: S.gender || null, note: S.note,
+    stylist_ids: ids(S.stylists), assistant_ids: ids(S.assistants),
     items: S.items.filter((i) => cents(i.amount)).map((i) => ({ category: i.category, amount: cents(i.amount) })),
     credits,
-    head_employee_id: S.head_category ? +S.head_employee_id || null : null,
-    head_category: S.head_category || null,
+    head_employee_id: S.items.length ? +S.head_employee_id || null : null,
+    head_category: S.items.length ? S.head_category || null : null,
     products: S.products.map((p) => ({ product_id: +p.product_id, qty: +p.qty || 1, amount: cents(p.amount), main_employee_id: +p.main, sub_employee_id: +p.sub || null })),
     cards: S.cards.map((c) => ({ kind: c.kind, amount: cents(c.amount), staff: [...c.staff] })),
     pay_card: cents(S.pay_card), pay_cash: cents(S.pay_cash),
@@ -295,7 +299,7 @@ function payloadFromState(S) {
 }
 
 function bindTicketForm(view, S) {
-  const rerender = () => { renderTicketForm(view, S); };
+  const rerender = () => { renderTicketForm(view, S); if (S.id) loadTicketLogs(S.id); };
   const list = (role) => (role === 'stylist' ? S.stylists : S.assistants);
 
   view.oninput = (e) => {
@@ -365,8 +369,9 @@ function bindTicketForm(view, S) {
     else if (act === 'del-card') { S.cards.splice(i, 1); autofill(S); }
     else if (act === 'save') return saveTicket(S);
     else if (act === 'delete') {
-      if (!confirm(`确定删除单子 ${S.ticket_no}？删除后提成会重新计算，卖出的产品会加回库存。`)) return;
-      try { await api('/tickets/' + S.id, { method: 'DELETE' }); toast('已删除'); await loadRefs(); location.hash = '#/tickets'; }
+      const reason = prompt(`删除单子 ${S.ticket_no}？\n删除后不算业绩，卖出的产品退回库存；以后可以在「单子」页的「已删除」里恢复。\n\n删除原因（可以不填）：`, '');
+      if (reason === null) return;
+      try { await api('/tickets/' + S.id, { method: 'DELETE', body: { reason } }); toast('已删除'); await loadRefs(); location.hash = '#/tickets'; }
       catch (err) { toast(err.message, 'bad'); }
       return;
     }
@@ -383,16 +388,43 @@ function syncPeopleInputs(view, S) {
   // 项目类型集合没变时不需要重画；变了的情况由 change 事件处理
 }
 
-async function saveTicket(S) {
+async function saveTicket(S, confirmed = false) {
   try {
-    const body = payloadFromState(S);
+    const body = { ...payloadFromState(S), confirmed };
     const r = S.id ? await api('/tickets/' + S.id, { method: 'PUT', body }) : await api('/tickets', { method: 'POST', body });
+    S.errors = [];
     await loadRefs();
     if (r.warnings && r.warnings.length) toast('已保存。' + r.warnings.join('；'), 'warn');
     else toast(S.id ? '已保存修改' : `单子 ${body.ticket_no} 已保存`);
     if (S.id) location.hash = '#/tickets';
-    else { const next = newTicketState(); next.biz_date = S.biz_date; const n = body.ticket_no.match(/^(.*?)(\d+)$/); if (n) next.ticket_no = n[1] + String(+n[2] + 1).padStart(n[2].length, '0'); renderTicketForm($('#view'), next); bindTicketForm($('#view'), next); }
-  } catch (err) { toast(err.message, 'bad'); }
+    else { const next = newTicketState(); next.biz_date = S.biz_date; const n = body.ticket_no.match(/^(.*?)(\d+)$/); if (n) next.ticket_no = n[1] + String(+n[2] + 1).padStart(n[2].length, '0'); renderTicketForm($('#view'), next); bindTicketForm($('#view'), next); window.scrollTo(0, 0); }
+  } catch (err) {
+    if (err.status === 409 && err.data.need_confirm) {
+      // 提醒：确认后再保存一次
+      if (confirm('请确认：\n\n· ' + err.data.need_confirm.join('\n· ') + '\n\n确定要保存吗？')) return saveTicket(S, true);
+      return;
+    }
+    if (err.status === 400 && err.data.errors) {
+      S.errors = err.data.errors;
+      renderTicketForm($('#view'), S);
+      if (S.id) loadTicketLogs(S.id);
+      $('.errbox').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    toast(err.message, 'bad');
+  }
+}
+
+const LOG_ACTION = { create: '新建', update: '修改', delete: '删除', restore: '恢复' };
+function logsHtml(logs) {
+  if (!logs.length) return '<span class="muted">没有记录</span>';
+  return `<table><thead><tr><th style="width:150px">时间</th><th style="width:60px">操作</th><th style="width:90px">账号</th><th>内容</th></tr></thead><tbody>
+    ${logs.map((l) => `<tr><td>${l.created_at.slice(0, 16).replace('T', ' ')}</td><td><span class="tag ${l.action === 'delete' ? '' : 'grey'}">${LOG_ACTION[l.action]}</span></td>
+      <td>${esc(l.username || '')}</td><td style="white-space:pre-line">${esc(l.detail || (l.action === 'delete' ? '（没有填原因）' : ''))}</td></tr>`).join('')}</tbody></table>`;
+}
+async function loadTicketLogs(id) {
+  const el = $('#tlogs'); if (!el) return;
+  el.innerHTML = logsHtml(await api(`/tickets/${id}/logs`));
 }
 
 routes.new = async (view) => {
@@ -405,24 +437,42 @@ routes.new = async (view) => {
 };
 routes.edit = async (view, id) => {
   const t = await api('/tickets/' + id);
+  if (t.deleted_at) {
+    view.innerHTML = `<h1>单子 ${esc(t.ticket_no)} <span class="tag">已删除</span></h1>
+      <div class="card">这张单子已经删除了，不算业绩。要修改请先恢复。 <button class="btn primary sm" id="rst">恢复这张单子</button></div>
+      <div class="card"><h2>操作记录</h2><div id="tlogs"></div></div>`;
+    $('#rst').onclick = () => restoreTicket(t.id, t.ticket_no, () => router());
+    return loadTicketLogs(t.id);
+  }
   const S = stateFromTicket(t);
-  renderTicketForm(view, S); bindTicketForm(view, S);
+  renderTicketForm(view, S); bindTicketForm(view, S); loadTicketLogs(S.id);
 };
+
+async function restoreTicket(id, no, done) {
+  if (!confirm(`恢复单子 ${no}？恢复后重新算业绩，产品会再从库存里扣掉。`)) return;
+  try {
+    const r = await api(`/tickets/${id}/restore`, { method: 'POST' });
+    await loadRefs();
+    toast(r.warnings && r.warnings.length ? '已恢复。' + r.warnings.join('；') : '已恢复', r.warnings && r.warnings.length ? 'warn' : '');
+    done();
+  } catch (err) { toast(err.message, 'bad'); }
+}
 
 // ============================================================ 单子列表
 routes.tickets = async (view) => {
-  const st = routes.tickets.st || (routes.tickets.st = { from: today(), to: today(), q: '' });
+  const st = routes.tickets.st || (routes.tickets.st = { from: today(), to: today(), q: '', deleted: false });
   view.innerHTML = `<h1>单子</h1>
   <div class="card"><div class="row">
     <label>从<input type="date" id="tf" value="${st.from}"></label>
     <label>到<input type="date" id="tt" value="${st.to}"></label>
     <label>单号<input id="tq" value="${esc(st.q)}" placeholder="搜索单号"></label>
     <button class="btn primary" id="tgo">查询</button>
+    <div class="seg"><button id="tnorm" class="${!st.deleted ? 'on' : ''}">正常</button><button id="tdel" class="${st.deleted ? 'on' : ''}">已删除</button></div>
     <span class="spacer"></span><a class="btn" href="#/new">+ 开单</a>
   </div></div><div class="card scroll" id="tlist">加载中…</div>`;
   const load = async () => {
     st.from = $('#tf').value; st.to = $('#tt').value || st.from; st.q = $('#tq').value;
-    const ts = await api(`/tickets?from=${st.from}&to=${st.to}&q=${encodeURIComponent(st.q)}`);
+    const ts = await api(`/tickets?from=${st.from}&to=${st.to}&q=${encodeURIComponent(st.q)}${st.deleted ? '&deleted=1' : ''}`);
     const sum = ts.reduce((a, t) => ({ total: a.total + t.total, card: a.card + t.pay_card, cash: a.cash + t.pay_cash }), { total: 0, card: 0, cash: 0 });
     $('#tlist').innerHTML = ts.length ? `<table><thead><tr><th>日期</th><th>单号</th><th>项目</th><th>理发师 / 助理</th><th>人数记给</th><th>产品 / 卡</th><th class="num">合计</th><th class="num">划卡</th><th class="num">现金</th><th></th></tr></thead><tbody>
       ${ts.map((t) => {
@@ -434,11 +484,17 @@ routes.tickets = async (view) => {
           <td>${t.head_category ? `${esc(empName(t.head_employee_id))}·${CAT[t.head_category]} ${t.is_regular ? '<span class="tag green">熟</span>' : '<span class="tag grey">新</span>'} ${t.gender === 'M' ? '男' : t.gender === 'F' ? '女' : ''}` : '<span class="muted">-</span>'}</td>
           <td>${extra || '<span class="muted">-</span>'}</td>
           <td class="num"><b>${money(t.total)}</b></td><td class="num">${money(t.pay_card)}</td><td class="num">${money(t.pay_cash)}</td>
-          <td><a class="btn sm" href="#/edit/${t.id}">修改</a></td></tr>`;
+          <td style="white-space:nowrap">${st.deleted ? `<button class="btn sm" data-restore="${t.id}" data-no="${esc(t.ticket_no)}">恢复</button>` : `<a class="btn sm" href="#/edit/${t.id}">修改</a>`} <button class="btn ghost sm" data-logs="${t.id}" data-no="${esc(t.ticket_no)}">记录</button></td></tr>`;
       }).join('')}</tbody>
       <tfoot><tr><td colspan="6">共 ${ts.length} 张</td><td class="num">${money(sum.total)}</td><td class="num">${money(sum.card)}</td><td class="num">${money(sum.cash)}</td><td></td></tr></tfoot></table>`
-      : '<div class="muted">这段时间没有单子</div>';
+      : `<div class="muted">这段时间没有${st.deleted ? '删除的' : ''}单子</div>`;
+    $('#tlist').querySelectorAll('[data-restore]').forEach((b) => (b.onclick = () => restoreTicket(+b.dataset.restore, b.dataset.no, load)));
+    $('#tlist').querySelectorAll('[data-logs]').forEach((b) => (b.onclick = async () => {
+      modal(`<h2>单子 ${esc(b.dataset.no)} · 操作记录</h2>${logsHtml(await api(`/tickets/${b.dataset.logs}/logs`))}`);
+    }));
   };
+  $('#tnorm').onclick = () => { st.deleted = false; routes.tickets(view); };
+  $('#tdel').onclick = () => { st.deleted = true; routes.tickets(view); };
   $('#tgo').onclick = load;
   $('#tq').onkeydown = (e) => { if (e.key === 'Enter') load(); };
   await load();
@@ -582,7 +638,7 @@ function employeeForm(e) {
       <h2>提成比例 <span class="hint">${isNew ? '已按类型填好默认值，可以改' : '改了以后，只对之后录入的单子生效'}</span></h2>
       <div class="form-grid">${rateFields.map(([k, l]) => `<label>${l}<input class="small" data-rate="${k}" value="${pct(st.rates[k])}"></label>`).join('')}</div>
       ${st.role === 'stylist' ? `<h2 style="margin-top:14px">阶梯奖励 <span class="hint">当月累计超过门槛后，之后每一笔多拿的比例</span></h2>
-        <div id="tiers">${st.rates.tiers.map(([t, p], i) => `<div class="line">超过 <input class="money" data-tt="${i}" value="${t / 100}"> 元，之后每笔加 <input class="small" data-tp="${i}" value="${pct(p)}"> % <button class="btn ghost sm danger" data-tdel="${i}">删</button></div>`).join('')}</div>
+        <div id="tiers">${st.rates.tiers.length ? '' : '<div class="hint" style="margin-bottom:6px">没有阶梯：这个理发师不参加阶梯奖励。</div>'}${st.rates.tiers.map(([t, p], i) => `<div class="line">超过 <input class="money" data-tt="${i}" value="${t / 100}"> 元，之后每笔加 <input class="small" data-tp="${i}" value="${pct(p)}"> % <button class="btn ghost sm danger" data-tdel="${i}">删</button></div>`).join('')}</div>
         <button class="btn sm" id="tadd">+ 加一档</button>` : ''}
       <div class="row" style="margin-top:18px"><span class="spacer"></span><button class="btn primary" id="f-save">${isNew ? '创建' : '保存'}</button></div>
       <div class="error" id="f-err"></div>`}`);

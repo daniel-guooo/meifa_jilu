@@ -116,3 +116,7 @@ a.btn.primary { color: #fff; }
 .tag { white-space: nowrap; }
 td:first-child { white-space: nowrap; }
 td a { color: var(--accent); }
+
+.req::after { content: " *"; color: var(--bad); }
+.errbox { border-color: var(--bad); background: #fdf3f2; color: var(--bad); }
+.errbox ul { margin: 6px 0 0; padding-left: 20px; }

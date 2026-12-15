@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import date
 from bisect import bisect_right
 from typing import Optional
 
 from .db import now_str
-from .models import (EMPLOYEE_CLASSES, Employee, Product, RateSet, Ticket, ValidationError,
-                     employee_from_row)
+from .models import (CARD_NAMES, CATEGORY_NAMES, EMPLOYEE_CLASSES, Employee, NeedConfirm, Product,
+                     RateSet, Ticket, ValidationError, employee_from_row, yuan)
 
 
 # =========================================================================== 员工
@@ -107,11 +108,19 @@ def _validate_employee_fields(data: dict, role: str) -> dict:
                 fixed_salary=fixed, guarantee_amount=guarantee)
 
 
+def _check_name_free(db, table: str, name: str, exclude_id=None, what="员工"):
+    r = db.execute(f"SELECT 1 FROM {table} WHERE name=? AND active=1 AND id IS NOT ?",
+                   (name, exclude_id)).fetchone()
+    if r:
+        raise ValidationError(f"已经有一个在用的{what}叫「{name}」了")
+
+
 def create_employee(db, data: dict) -> int:
     role = data.get("role")
     if role not in EMPLOYEE_CLASSES:
         raise ValidationError("请先选择：理发师 还是 助理")
     f = _validate_employee_fields(data, role)
+    _check_name_free(db, "employees", f["name"])
     defaults = EMPLOYEE_CLASSES[role].default_rates(f["client_type"])
     rates = _parse_rates(data, defaults)
     when = now_str()
@@ -133,6 +142,8 @@ def update_employee(db, eid: int, data: dict):
         raise ValidationError("员工不存在")
     f = _validate_employee_fields({**e.to_dict(), **data}, e.role)
     active = int(bool(data.get("active", e.active)))
+    if active:
+        _check_name_free(db, "employees", f["name"], eid)
     db.execute("UPDATE employees SET name=?, client_type=?, pay_mode=?, fixed_salary=?, "
                "guarantee_amount=?, active=? WHERE id=?",
                (f["name"], f["client_type"], f["pay_mode"], f["fixed_salary"],
@@ -163,8 +174,11 @@ def create_product(db, data: dict) -> int:
     if not name:
         raise ValidationError("请填写产品名字")
     cost, price, stock = (int(data.get(k) or 0) for k in ("cost_price", "sale_price", "stock"))
-    if cost < 0 or price < 0:
-        raise ValidationError("价格不能是负数")
+    if cost < 0:
+        raise ValidationError("进价不能是负数")
+    if price <= 0:
+        raise ValidationError("请填写售价")
+    _check_name_free(db, "products", name, what="产品")
     when = now_str()
     cur = db.execute("INSERT INTO products (name, cost_price, sale_price, stock, active, created_at) "
                      "VALUES (?,?,?,0,1,?)", (name, cost, price, when))
@@ -183,10 +197,17 @@ def update_product(db, pid: int, data: dict):
     name = (data.get("name", p.name) or "").strip()
     if not name:
         raise ValidationError("请填写产品名字")
+    price = int(data.get("sale_price", p.sale_price) or 0)
+    cost = int(data.get("cost_price", p.cost_price) or 0)
+    if price <= 0:
+        raise ValidationError("请填写售价")
+    if cost < 0:
+        raise ValidationError("进价不能是负数")
+    active = bool(data.get("active", p.active))
+    if active:
+        _check_name_free(db, "products", name, pid, what="产品")
     db.execute("UPDATE products SET name=?, cost_price=?, sale_price=?, active=? WHERE id=?",
-               (name, int(data.get("cost_price", p.cost_price)),
-                int(data.get("sale_price", p.sale_price)),
-                int(bool(data.get("active", p.active))), pid))
+               (name, cost, price, int(active), pid))
     db.commit()
 
 
@@ -235,6 +256,7 @@ def ticket_from_payload(data: dict) -> Ticket:
     def opt(v):
         return int(v) if v not in (None, "", 0, "0") else None
 
+    reg = data.get("is_regular")
     try:
         return Ticket(
             ticket_no=str(data.get("ticket_no") or "").strip(),
@@ -244,8 +266,8 @@ def ticket_from_payload(data: dict) -> Ticket:
             credits=[{"employee_id": int(x["employee_id"]), "category": x["category"],
                       "amount": i(x["amount"])}
                      for x in data.get("credits", []) if i(x.get("amount")) > 0],
-            products=[{"product_id": int(x["product_id"]), "qty": i(x.get("qty", 1)),
-                       "amount": i(x["amount"]), "main_employee_id": int(x["main_employee_id"]),
+            products=[{"product_id": opt(x.get("product_id")), "qty": i(x.get("qty", 1)),
+                       "amount": i(x["amount"]), "main_employee_id": opt(x.get("main_employee_id")),
                        "sub_employee_id": opt(x.get("sub_employee_id"))}
                       for x in data.get("products", [])],
             cards=[{"kind": x["kind"], "amount": i(x["amount"]),
@@ -255,9 +277,11 @@ def ticket_from_payload(data: dict) -> Ticket:
             pay_cash=i(data.get("pay_cash")),
             head_employee_id=opt(data.get("head_employee_id")),
             head_category=data.get("head_category") or None,
-            is_regular=bool(data.get("is_regular")),
+            is_regular=None if reg is None or reg == "" else bool(reg),
             gender=data.get("gender") or None,
-            note=data.get("note") or "",
+            note=(data.get("note") or "").strip(),
+            stylist_ids=[int(x) for x in data.get("stylist_ids") or []],
+            assistant_ids=[int(x) for x in data.get("assistant_ids") or []],
         )
     except (KeyError, TypeError, ValueError) as ex:
         raise ValidationError(f"单子内容不完整：{ex}")
@@ -284,10 +308,19 @@ def _write_ticket_children(db, tid: int, t: Ticket):
                        (cid, eid))
 
 
-def _revert_ticket_children(db, tid: int):
+def _revert_stock(db, tid: int):
     for r in db.execute("SELECT product_id, qty FROM ticket_products WHERE ticket_id=?",
                         (tid,)).fetchall():
         _stock_change(db, r["product_id"], r["qty"], "sale_revert", ticket_id=tid)
+
+
+def _apply_stock(db, tid: int):
+    for r in db.execute("SELECT product_id, qty FROM ticket_products WHERE ticket_id=?",
+                        (tid,)).fetchall():
+        _stock_change(db, r["product_id"], -r["qty"], "sale", ticket_id=tid)
+
+
+def _delete_children(db, tid: int):
     for table in ("ticket_items", "ticket_credits", "ticket_products", "ticket_cards"):
         db.execute(f"DELETE FROM {table} WHERE ticket_id=?", (tid,))
 
@@ -301,10 +334,92 @@ def _stock_warnings(db, t: Ticket) -> list[str]:
     return warns
 
 
-def save_ticket(db, data: dict, tid: Optional[int] = None) -> tuple[int, list[str]]:
-    """新建（tid=None）或修改单子。返回 (id, 提醒列表)。"""
+def _no_taken(db, ticket_no: str, exclude_id: Optional[int] = None) -> bool:
+    r = db.execute("SELECT id FROM tickets WHERE ticket_no=? AND deleted_at IS NULL "
+                   "AND id IS NOT ?", (ticket_no, exclude_id)).fetchone()
+    return r is not None
+
+
+# ---------------------------------------------------------------- 操作记录
+def _log(db, tid: int, action: str, detail: str, user: Optional[str]):
+    db.execute("INSERT INTO ticket_logs (ticket_id, action, detail, username, created_at) "
+               "VALUES (?,?,?,?,?)", (tid, action, detail, user, now_str()))
+
+
+def describe_ticket(t: Ticket, emps: dict, prods: dict) -> dict:
+    """把单子拆成「一段一段的文字」，用来比较修改前后。"""
+    name = lambda eid: emps[eid].name if eid in emps else f"#{eid}"
+    pname = lambda pid: prods[pid].name if pid in prods else f"#{pid}"
+    d = {
+        "单号": t.ticket_no,
+        "日期": t.biz_date,
+        "新/熟": {None: "未选", True: "熟客", False: "新客"}[t.is_regular],
+        "男/女": {"M": "男", "F": "女"}.get(t.gender, "未选"),
+        "项目": "、".join(f"{CATEGORY_NAMES[i['category']]} {yuan(i['amount'])}" for i in t.items) or "无",
+        "人数记给": (f"{name(t.head_employee_id)}·{CATEGORY_NAMES[t.head_category]}"
+                   if t.head_employee_id and t.head_category else "无"),
+        "产品": "、".join(
+            f"{pname(p['product_id'])}×{p['qty']} {yuan(p['amount'])}（主 {name(p['main_employee_id'])}"
+            + (f"，副 {name(p['sub_employee_id'])}" if p.get("sub_employee_id") else "") + "）"
+            for p in t.products) or "无",
+        "售卡/续卡": "、".join(
+            f"{CARD_NAMES[c['kind']]} {yuan(c['amount'])}（{'、'.join(name(e) for e in c['staff'])}）"
+            for c in t.cards) or "无",
+        "划卡": yuan(t.pay_card),
+        "现金": yuan(t.pay_cash),
+        "备注": t.note or "无",
+    }
+    people = {}
+    for c in t.credits:
+        people.setdefault(c["employee_id"], []).append(
+            f"{CATEGORY_NAMES[c['category']]} {yuan(c['amount'])}")
+    for eid in sorted(people):
+        d[f"员工 {name(eid)}"] = "、".join(people[eid])
+    return d
+
+
+def diff_ticket(old: Ticket, new: Ticket, emps: dict, prods: dict) -> str:
+    a, b = describe_ticket(old, emps, prods), describe_ticket(new, emps, prods)
+    lines = []
+    for k in list(dict.fromkeys(list(a) + list(b))):
+        va, vb = a.get(k, "无"), b.get(k, "无")
+        if va != vb:
+            lines.append(f"{k}：{va} → {vb}")
+    return "\n".join(lines) or "没有改动内容"
+
+
+def summary_ticket(t: Ticket, emps: dict, prods: dict) -> str:
+    d = describe_ticket(t, emps, prods)
+    return "\n".join(f"{k}：{v}" for k, v in d.items() if v not in ("无",))
+
+
+def ticket_logs(db, tid: int) -> list[dict]:
+    return [dict(r) for r in db.execute(
+        "SELECT * FROM ticket_logs WHERE ticket_id=? ORDER BY id DESC", (tid,))]
+
+
+# ---------------------------------------------------------------- 保存 / 删除 / 恢复
+def save_ticket(db, data: dict, tid: Optional[int] = None,
+                user: Optional[str] = None) -> tuple[int, list[str]]:
+    """新建（tid=None）或修改单子。
+
+    有错误抛 ValidationError；有提醒且没确认抛 NeedConfirm；
+    成功返回 (id, 保存后的提醒，例如库存不够)。
+    """
     t = ticket_from_payload(data)
-    t.validate(employees_by_id(db), products_by_id(db))
+    emps, prods = employees_by_id(db), products_by_id(db)
+    old = None
+    if tid is not None:
+        old = get_ticket(db, tid)
+        if old is None:
+            raise ValidationError("单子不存在")
+        if old.deleted_at:
+            raise ValidationError("这张单子已经删除了，要先恢复才能改")
+    confirms = t.validate(emps, prods, date.today().isoformat())
+    if _no_taken(db, t.ticket_no, tid):
+        raise ValidationError(f"单号 {t.ticket_no} 已经录过了")
+    if confirms and not data.get("confirmed"):
+        raise NeedConfirm(confirms)
     when = now_str()
     try:
         if tid is None:
@@ -313,46 +428,78 @@ def save_ticket(db, data: dict, tid: Optional[int] = None) -> tuple[int, list[st
                 "head_category, is_regular, gender, pay_card, pay_cash, note) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                 (t.ticket_no, t.biz_date, when, when, t.head_employee_id, t.head_category,
-                 int(t.is_regular), t.gender, t.pay_card, t.pay_cash, t.note)).lastrowid
+                 int(bool(t.is_regular)), t.gender, t.pay_card, t.pay_cash, t.note)).lastrowid
+            _write_ticket_children(db, tid, t)
+            _log(db, tid, "create", summary_ticket(t, emps, prods), user)
         else:
-            if db.execute("SELECT 1 FROM tickets WHERE id=?", (tid,)).fetchone() is None:
-                raise ValidationError("单子不存在")
-            _revert_ticket_children(db, tid)
+            _revert_stock(db, tid)
+            _delete_children(db, tid)
             # 录入时间 created_at 不变：阶梯顺序和提成比例都按原来的
             db.execute(
                 "UPDATE tickets SET ticket_no=?, biz_date=?, updated_at=?, head_employee_id=?, "
                 "head_category=?, is_regular=?, gender=?, pay_card=?, pay_cash=?, note=? WHERE id=?",
                 (t.ticket_no, t.biz_date, when, t.head_employee_id, t.head_category,
-                 int(t.is_regular), t.gender, t.pay_card, t.pay_cash, t.note, tid))
-        _write_ticket_children(db, tid, t)
+                 int(bool(t.is_regular)), t.gender, t.pay_card, t.pay_cash, t.note, tid))
+            _write_ticket_children(db, tid, t)
+            _log(db, tid, "update", diff_ticket(old, t, emps, prods), user)
         warns = _stock_warnings(db, t)
         db.commit()
-    except sqlite3.IntegrityError as ex:
-        db.rollback()
-        if "ticket_no" in str(ex):
-            raise ValidationError(f"单号 {t.ticket_no} 已经录过了")
-        raise
     except Exception:
         db.rollback()
         raise
     return tid, warns
 
 
-def delete_ticket(db, tid: int):
-    if db.execute("SELECT 1 FROM tickets WHERE id=?", (tid,)).fetchone() is None:
+def delete_ticket(db, tid: int, user: Optional[str] = None, reason: str = ""):
+    """软删除：单子还在数据库里，但不算业绩；卖出的产品退回库存。"""
+    r = db.execute("SELECT deleted_at FROM tickets WHERE id=?", (tid,)).fetchone()
+    if r is None:
         raise ValidationError("单子不存在")
-    _revert_ticket_children(db, tid)
-    db.execute("DELETE FROM tickets WHERE id=?", (tid,))
-    db.commit()
+    if r["deleted_at"]:
+        raise ValidationError("这张单子已经删除过了")
+    try:
+        _revert_stock(db, tid)
+        db.execute("UPDATE tickets SET deleted_at=? WHERE id=?", (now_str(), tid))
+        _log(db, tid, "delete", reason.strip() or "", user)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
-def load_tickets(db, date_from: str, date_to: str, ticket_no: str = "") -> list[Ticket]:
-    """读出日期范围内的完整单子（含明细）。"""
-    sql = "SELECT * FROM tickets WHERE biz_date BETWEEN ? AND ?"
-    args = [date_from, date_to]
-    if ticket_no:
-        sql += " AND ticket_no LIKE ?"
-        args.append(f"%{ticket_no}%")
+def restore_ticket(db, tid: int, user: Optional[str] = None) -> list[str]:
+    t = get_ticket(db, tid)
+    if t is None:
+        raise ValidationError("单子不存在")
+    if not t.deleted_at:
+        raise ValidationError("这张单子没有被删除")
+    if _no_taken(db, t.ticket_no, tid):
+        raise ValidationError(f"单号 {t.ticket_no} 已经被另一张单子用了，不能恢复")
+    try:
+        _apply_stock(db, tid)
+        db.execute("UPDATE tickets SET deleted_at=NULL WHERE id=?", (tid,))
+        _log(db, tid, "restore", "", user)
+        warns = _stock_warnings(db, t)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return warns
+
+
+# ---------------------------------------------------------------- 读取
+def load_tickets(db, date_from: str, date_to: str, ticket_no: str = "",
+                 deleted: bool = False, ids: Optional[list] = None) -> list[Ticket]:
+    """读出完整单子（含明细）。默认只读没删除的；deleted=True 只读已删除的。"""
+    if ids is not None:
+        sql, args = f"SELECT * FROM tickets WHERE id IN ({','.join('?' * len(ids))})", list(ids)
+    else:
+        sql = "SELECT * FROM tickets WHERE biz_date BETWEEN ? AND ?"
+        sql += " AND deleted_at IS NOT NULL" if deleted else " AND deleted_at IS NULL"
+        args = [date_from, date_to]
+        if ticket_no:
+            sql += " AND ticket_no LIKE ?"
+            args.append(f"%{ticket_no}%")
     rows = db.execute(sql + " ORDER BY created_at, id", args).fetchall()
     if not rows:
         return []
@@ -366,7 +513,8 @@ def load_tickets(db, date_from: str, date_to: str, ticket_no: str = "") -> list[
             created_at=d["created_at"], updated_at=d["updated_at"],
             head_employee_id=d["head_employee_id"], head_category=d["head_category"],
             is_regular=bool(d["is_regular"]), gender=d["gender"],
-            pay_card=d["pay_card"], pay_cash=d["pay_cash"], note=d["note"] or "")
+            pay_card=d["pay_card"], pay_cash=d["pay_cash"], note=d["note"] or "",
+            deleted_at=d["deleted_at"])
     for r in db.execute(f"SELECT * FROM ticket_items WHERE ticket_id IN ({marks}) ORDER BY id", ids):
         tickets[r["ticket_id"]].items.append({"category": r["category"], "amount": r["amount"]})
     for r in db.execute(f"SELECT * FROM ticket_credits WHERE ticket_id IN ({marks}) ORDER BY id", ids):
@@ -390,10 +538,5 @@ def load_tickets(db, date_from: str, date_to: str, ticket_no: str = "") -> list[
 
 
 def get_ticket(db, tid: int) -> Optional[Ticket]:
-    r = db.execute("SELECT biz_date FROM tickets WHERE id=?", (tid,)).fetchone()
-    if r is None:
-        return None
-    for t in load_tickets(db, r["biz_date"], r["biz_date"]):
-        if t.id == tid:
-            return t
-    return None
+    ts = load_tickets(db, "", "", ids=[tid])
+    return ts[0] if ts else None

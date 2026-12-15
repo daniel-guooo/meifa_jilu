@@ -206,7 +206,22 @@ class Product:
 
 # --------------------------------------------------------------------------- 单子
 class ValidationError(Exception):
-    pass
+    """错误：不让保存。"""
+
+
+class NeedConfirm(Exception):
+    """提醒：前台点「确定」后才保存。"""
+
+    def __init__(self, messages: list):
+        super().__init__("；".join(messages))
+        self.messages = messages
+
+
+BIG_AMOUNT = 1_000_000   # 单项超过 1 万元（分）提醒确认
+
+
+def yuan(cents) -> str:
+    return f"{cents / 100:g}"
 
 
 @dataclass
@@ -221,12 +236,16 @@ class Ticket:
     pay_cash: int = 0
     head_employee_id: Optional[int] = None
     head_category: Optional[str] = None
-    is_regular: bool = False
+    is_regular: Optional[bool] = None   # None = 没选
     gender: Optional[str] = None
     note: str = ""
+    # 开单页上选了哪些理发师 / 助理（用来检查「选了人但没填金额」）
+    stylist_ids: list = field(default_factory=list)
+    assistant_ids: list = field(default_factory=list)
     id: Optional[int] = None
     created_at: str = ""
     updated_at: str = ""
+    deleted_at: Optional[str] = None
 
     @property
     def items_total(self) -> int:
@@ -244,15 +263,13 @@ class Ticket:
     def total(self) -> int:
         return self.items_total + self.products_total + self.cards_total
 
-    def validate(self, employees: dict, products: dict):
-        """employees: {id: Employee}, products: {id: Product}。不通过抛 ValidationError。"""
+    def validate(self, employees: dict, products: dict, today: str) -> list:
+        """检查单子。
+
+        有错误 -> 抛 ValidationError（不让保存）；
+        没错误 -> 返回需要前台确认的提醒列表（可能为空）。
+        """
         errs = []
-        if not str(self.ticket_no).strip():
-            errs.append("请填写单号")
-        if not self.biz_date:
-            errs.append("请填写日期")
-        if not (self.items or self.products or self.cards):
-            errs.append("单子是空的：至少要有一个项目、产品或售卡/续卡")
 
         def emp(eid, what):
             e = employees.get(eid)
@@ -260,58 +277,140 @@ class Ticket:
                 errs.append(f"{what}：员工不存在")
             return e
 
+        # ---- 任何单子都必填 ----
+        if not str(self.ticket_no).strip():
+            errs.append("请填写单号")
+        if not self.biz_date:
+            errs.append("请填写日期")
+        elif self.biz_date > today:
+            errs.append("日期不能是未来的日期")
+        if not (self.items or self.products or self.cards):
+            errs.append("单子是空的：至少要有一个项目、产品或售卡/续卡")
+        if self.pay_card < 0 or self.pay_cash < 0:
+            errs.append("划卡、现金不能是负数")
+        if self.pay_card + self.pay_cash != self.total:
+            errs.append(f"划卡 + 现金 = {yuan(self.pay_card + self.pay_cash)} 元，"
+                        f"但单子合计 = {yuan(self.total)} 元，两个要相等")
+
+        # ---- 选了哪些人 ----
+        picked = self.stylist_ids + self.assistant_ids
+        if len(picked) != len(set(picked)):
+            errs.append("同一个员工在这张单子里出现了两次")
+        for eid in self.stylist_ids:
+            e = emp(eid, "理发师")
+            if e is not None and e.role != "stylist":
+                errs.append(f"「{e.name}」不是理发师")
+        for eid in self.assistant_ids:
+            e = emp(eid, "助理")
+            if e is not None and e.role != "assistant":
+                errs.append(f"「{e.name}」不是助理")
+        credited = {c["employee_id"] for c in self.credits}
+        for eid in picked:
+            e = employees.get(eid)
+            if e is not None and eid not in credited:
+                errs.append(f"选了「{e.name}」但没有填他做了什么")
+        for c in self.credits:
+            e = emp(c["employee_id"], "业绩")
+            if e is not None and picked and c["employee_id"] not in picked:
+                errs.append(f"「{e.name}」没有在理发师/助理里")
+
+        # ---- 服务项目 ----
+        item_cats = {i["category"] for i in self.items}
+        cat_total = {c: sum(i["amount"] for i in self.items if i["category"] == c) for c in CATEGORIES}
         for i in self.items:
             if i["category"] not in CATEGORIES:
                 errs.append("项目类型不对")
-            if i["amount"] < 0:
-                errs.append("项目金额不能是负数")
-
+            elif i["amount"] <= 0:
+                errs.append(f"{CATEGORY_NAMES[i['category']]}的金额要大于 0")
+        person_cat = {}
         for c in self.credits:
-            emp(c["employee_id"], "业绩分配")
             if c["category"] not in CATEGORIES:
-                errs.append("业绩分配的项目类型不对")
+                errs.append("业绩的项目类型不对")
+                continue
             if c["amount"] < 0:
                 errs.append("业绩不能是负数")
-        if self.items and not self.credits:
-            errs.append("有项目但没有填是谁做的")
+            if c["category"] not in item_cats:
+                errs.append(f"填了{CATEGORY_NAMES[c['category']]}的业绩，但项目里没有{CATEGORY_NAMES[c['category']]}")
+            key = (c["employee_id"], c["category"])
+            person_cat[key] = person_cat.get(key, 0) + c["amount"]
+        for (eid, cat), amt in person_cat.items():
+            if cat in item_cats and amt > cat_total[cat] and eid in employees:
+                errs.append(f"「{employees[eid].name}」的{CATEGORY_NAMES[cat]}填了 {yuan(amt)}，"
+                            f"超过了这一项的实收 {yuan(cat_total[cat])}")
 
-        if self.head_category or self.head_employee_id:
-            e = emp(self.head_employee_id, "人数记给")
-            if e is not None and not e.counts_heads:
-                errs.append("人数只能记给理发师")
-            if self.head_category not in CATEGORIES:
-                errs.append("请选择人数记在哪一项")
-            elif self.head_category not in {i["category"] for i in self.items}:
-                errs.append("人数记的项目不在这张单子的项目里")
+        stylist_credit_cats = {c["category"] for c in self.credits if c["amount"] > 0
+                               and employees.get(c["employee_id"]) is not None
+                               and employees[c["employee_id"]].role == "stylist"}
+        if self.items:
+            if self.is_regular is None:
+                errs.append("请选择 新客 还是 熟客")
+            if self.gender not in ("M", "F"):
+                errs.append("请选择 男 还是 女")
+            if not stylist_credit_cats:
+                errs.append("请选择理发师并填写他做的项目")
+            for cat in sorted(item_cats & set(CATEGORIES), key=CATEGORIES.index):
+                if stylist_credit_cats and cat not in stylist_credit_cats:
+                    errs.append(f"{CATEGORY_NAMES[cat]}没有理发师认领")
+            if not self.head_employee_id or not self.head_category:
+                errs.append("请选择人数记给哪个理发师、记在哪一项")
+            else:
+                e = emp(self.head_employee_id, "人数记给")
+                if e is not None and not e.counts_heads:
+                    errs.append("人数只能记给理发师")
+                elif e is not None and self.head_employee_id not in credited:
+                    errs.append("人数记给的理发师不在这张单子上")
+                if self.head_category not in item_cats:
+                    errs.append("人数记的项目不在这张单子的项目里")
+        elif self.head_employee_id or self.head_category:
+            errs.append("没有服务项目，不能记人数")
 
+        # ---- 产品 ----
         for p in self.products:
             if p["product_id"] not in products:
-                errs.append("产品不存在")
+                errs.append("请选择产品")
             if p["qty"] <= 0:
                 errs.append("产品数量要大于 0")
             if p["amount"] < 0:
                 errs.append("产品金额不能是负数")
-            emp(p["main_employee_id"], "产品 主")
+            if not p.get("main_employee_id"):
+                errs.append("产品要选「主」是谁")
+            else:
+                emp(p["main_employee_id"], "产品 主")
             if p.get("sub_employee_id"):
                 emp(p["sub_employee_id"], "产品 副")
                 if p["sub_employee_id"] == p["main_employee_id"]:
                     errs.append("产品的主和副不能是同一个人")
 
+        # ---- 售卡 / 续卡 ----
         for c in self.cards:
             if c["kind"] not in CARD_KINDS:
                 errs.append("卡的类型不对")
             if c["amount"] <= 0:
                 errs.append("售卡/续卡金额要大于 0")
             if not c.get("staff"):
-                errs.append("售卡/续卡要选是谁卖的")
+                errs.append("售卡/续卡要勾选是谁卖的")
             for eid in c.get("staff", []):
                 emp(eid, "售卡/续卡")
 
-        if self.pay_card < 0 or self.pay_cash < 0:
-            errs.append("划卡、现金不能是负数")
-        if self.pay_card + self.pay_cash != self.total:
-            errs.append(f"划卡 + 现金 = {(self.pay_card + self.pay_cash) / 100:g} 元，"
-                        f"但单子合计 = {self.total / 100:g} 元，两个要相等")
         if errs:
-            # 去重，保持顺序
             raise ValidationError("；".join(dict.fromkeys(errs)))
+
+        # ---- 提醒（不拦截，前台确认即可） ----
+        warns = []
+        if self.items and not any(
+                employees[c["employee_id"]].role == "assistant" for c in self.credits):
+            warns.append("这张单子没有助理")
+        for cat in sorted(item_cats & set(CATEGORIES), key=CATEGORIES.index):
+            got = sum(c["amount"] for c in self.credits if c["category"] == cat
+                      and employees[c["employee_id"]].role == "stylist")
+            if 0 < got < cat_total[cat]:
+                warns.append(f"{CATEGORY_NAMES[cat]}实收 {yuan(cat_total[cat])}，"
+                             f"理发师一共只记了 {yuan(got)}")
+        for i in self.items:
+            if i["amount"] > BIG_AMOUNT:
+                warns.append(f"{CATEGORY_NAMES[i['category']]} {yuan(i['amount'])} 元，金额超过 1 万")
+        for p in self.products:
+            if p["amount"] > BIG_AMOUNT:
+                name = products[p["product_id"]].name if p["product_id"] in products else "产品"
+                warns.append(f"{name} {yuan(p['amount'])} 元，金额超过 1 万")
+        return warns

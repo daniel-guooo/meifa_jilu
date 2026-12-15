@@ -11,7 +11,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 from . import calc, repo
 from .db import get_db, now_str
-from .models import CATEGORIES, Stylist, Assistant, ValidationError
+from .models import Assistant, NeedConfirm, Stylist, ValidationError
 
 bp = Blueprint("api", __name__, url_prefix="/api")
 
@@ -19,7 +19,17 @@ bp = Blueprint("api", __name__, url_prefix="/api")
 # --------------------------------------------------------------------------- 通用
 @bp.errorhandler(ValidationError)
 def _validation(ex):
-    return jsonify(error=str(ex)), 400
+    return jsonify(error=str(ex), errors=str(ex).split("；")), 400
+
+
+@bp.errorhandler(NeedConfirm)
+def _need_confirm(ex):
+    # 409：有提醒，前台确认后带 confirmed=true 再提交一次
+    return jsonify(need_confirm=ex.messages), 409
+
+
+def user() -> str:
+    return session.get("username") or ""
 
 
 def login_required(fn):
@@ -192,7 +202,7 @@ def product_logs(pid):
 def _ticket_json(t):
     return {
         "id": t.id, "ticket_no": t.ticket_no, "biz_date": t.biz_date,
-        "created_at": t.created_at, "updated_at": t.updated_at,
+        "created_at": t.created_at, "updated_at": t.updated_at, "deleted_at": t.deleted_at,
         "items": t.items, "credits": t.credits, "products": t.products, "cards": t.cards,
         "pay_card": t.pay_card, "pay_cash": t.pay_cash, "total": t.total,
         "head_employee_id": t.head_employee_id, "head_category": t.head_category,
@@ -206,7 +216,8 @@ def tickets():
     today = date.today().isoformat()
     f = request.args.get("from") or today
     to = request.args.get("to") or f
-    ts = repo.load_tickets(get_db(), f, to, request.args.get("q", "").strip())
+    deleted = request.args.get("deleted") == "1"
+    ts = repo.load_tickets(get_db(), f, to, request.args.get("q", "").strip(), deleted=deleted)
     ts.sort(key=lambda t: (t.biz_date, t.created_at), reverse=True)
     return jsonify([_ticket_json(t) for t in ts])
 
@@ -223,22 +234,34 @@ def ticket_get(tid):
 @bp.post("/tickets")
 @login_required
 def ticket_create():
-    tid, warns = repo.save_ticket(get_db(), body())
+    tid, warns = repo.save_ticket(get_db(), body(), user=user())
     return jsonify(id=tid, warnings=warns)
 
 
 @bp.put("/tickets/<int:tid>")
 @login_required
 def ticket_update(tid):
-    tid, warns = repo.save_ticket(get_db(), body(), tid)
+    tid, warns = repo.save_ticket(get_db(), body(), tid, user=user())
     return jsonify(id=tid, warnings=warns)
 
 
 @bp.delete("/tickets/<int:tid>")
 @login_required
 def ticket_delete(tid):
-    repo.delete_ticket(get_db(), tid)
+    repo.delete_ticket(get_db(), tid, user=user(), reason=body().get("reason", ""))
     return jsonify(ok=True)
+
+
+@bp.post("/tickets/<int:tid>/restore")
+@login_required
+def ticket_restore(tid):
+    return jsonify(ok=True, warnings=repo.restore_ticket(get_db(), tid, user=user()))
+
+
+@bp.get("/tickets/<int:tid>/logs")
+@login_required
+def ticket_logs(tid):
+    return jsonify(repo.ticket_logs(get_db(), tid))
 
 
 # --------------------------------------------------------------------------- 看板 / 工资

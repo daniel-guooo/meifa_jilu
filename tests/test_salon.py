@@ -4,7 +4,7 @@ import pytest
 
 from salon import create_app, calc, repo
 from salon.db import get_db
-from salon.models import ValidationError
+from salon.models import NeedConfirm, ValidationError
 
 
 @pytest.fixture
@@ -45,7 +45,14 @@ def ticket(db, day="2026-11-04", items=(), credits=(), products=(), cards=(), he
     pc = total if pay_card is None else pay_card
     data = {"ticket_no": kw.pop("no", f"T{_no[0]}"), "biz_date": day, "items": items,
             "credits": credits, "products": list(products), "cards": list(cards),
-            "pay_card": pc, "pay_cash": total - pc, **kw}
+            "pay_card": pc, "pay_cash": total - pc, "confirmed": True}
+    if items:   # 有服务项目时的必填项，测试里给默认值
+        emps = repo.employees_by_id(db)
+        first_stylist = next(c["employee_id"] for c in credits
+                             if emps[c["employee_id"]].role == "stylist")
+        data.update(is_regular=False, gender="F",
+                    head_employee_id=first_stylist, head_category=items[0]["category"])
+    data.update(kw)
     if head:
         data["head_employee_id"], data["head_category"] = head
     tid, warns = repo.save_ticket(db, data)
@@ -174,8 +181,9 @@ def test_validation(db):
                               "items": [{"category": "cut", "amount": 100}],
                               "credits": [{"employee_id": e["shop"], "category": "cut", "amount": 100}],
                               "pay_card": 50, "pay_cash": 0})
-    with pytest.raises(ValidationError, match="理发师"):
-        ticket(db, items=[("cut", 100)], credits=[(e["a1"], "cut", 100)], head=(e["a1"], "cut"))
+    with pytest.raises(ValidationError, match="人数只能记给理发师"):
+        ticket(db, items=[("cut", 100)], credits=[(e["shop"], "cut", 100), (e["a1"], "cut", 100)],
+               head=(e["a1"], "cut"))
     ticket(db, no="DUP", items=[("cut", 100)], credits=[(e["shop"], "cut", 100)])
     with pytest.raises(ValidationError, match="已经录过"):
         ticket(db, no="DUP", items=[("cut", 100)], credits=[(e["shop"], "cut", 100)])
@@ -195,6 +203,8 @@ def test_edit_and_delete_restore_stock(db):
     assert repo.get_ticket(db, tid).created_at == t.created_at   # 录入时间不变
     repo.delete_ticket(db, tid)
     assert repo.products_by_id(db)[pid].stock == 1
+    repo.restore_ticket(db, tid)
+    assert repo.products_by_id(db)[pid].stock == 0
 
 
 def test_api_login_flow(app):
@@ -216,3 +226,148 @@ def test_api_login_flow(app):
 
 def test_week_range():
     assert calc.period_range("week", "2026-12-16") == ("2026-12-14", "2026-12-20")
+
+
+# ------------------------------------------------------------------ 必填 / 提醒 / 软删除 / 记录
+def base(e, **kw):
+    d = {"ticket_no": "N1", "biz_date": "2026-11-04",
+         "items": [{"category": "cut", "amount": 500 * Y}, {"category": "perm", "amount": 1500 * Y}],
+         "credits": [{"employee_id": e["shop"], "category": "cut", "amount": 500 * Y},
+                     {"employee_id": e["shop"], "category": "perm", "amount": 1500 * Y},
+                     {"employee_id": e["a1"], "category": "cut", "amount": 500 * Y}],
+         "stylist_ids": [e["shop"]], "assistant_ids": [e["a1"]],
+         "head_employee_id": e["shop"], "head_category": "perm",
+         "is_regular": True, "gender": "F", "pay_card": 2000 * Y, "pay_cash": 0}
+    d.update(kw)
+    return d
+
+
+def test_required_fields(db):
+    e = mk(db)
+    repo.save_ticket(db, base(e))   # 完整的单子能保存
+    cases = [
+        (dict(is_regular=None), "新客 还是 熟客"),
+        (dict(gender=None), "男 还是 女"),
+        (dict(head_category=None), "人数记给"),
+        (dict(biz_date="2999-01-01"), "未来"),
+        (dict(ticket_no=""), "单号"),
+        (dict(assistant_ids=[e["a1"], e["a2"]]), "没有填他做了什么"),
+        (dict(stylist_ids=[e["shop"], e["shop"]]), "出现了两次"),
+        (dict(credits=[{"employee_id": e["shop"], "category": "cut", "amount": 500 * Y},
+                       {"employee_id": e["a1"], "category": "perm", "amount": 1500 * Y}],
+              head_category="cut"), "烫发没有理发师认领"),
+        (dict(credits=[{"employee_id": e["shop"], "category": "cut", "amount": 900 * Y},
+                       {"employee_id": e["shop"], "category": "perm", "amount": 1500 * Y}]), "超过了这一项的实收"),
+    ]
+    for i, (patch, msg) in enumerate(cases):
+        with pytest.raises(ValidationError, match=msg):
+            repo.save_ticket(db, base(e, ticket_no=f"X{i}", **patch) if "ticket_no" not in patch
+                             else base(e, **patch))
+
+
+def test_product_only_ticket_needs_no_gender(db):
+    e = mk(db)
+    pid = repo.create_product(db, {"name": "精华", "sale_price": 380 * Y})
+    repo.save_ticket(db, {"ticket_no": "P1", "biz_date": "2026-11-04",
+                          "products": [{"product_id": pid, "qty": 1, "amount": 380 * Y,
+                                        "main_employee_id": e["a1"]}],
+                          "pay_card": 0, "pay_cash": 380 * Y})
+
+
+def test_confirmations(db):
+    e = mk(db)
+    no_assistant = base(e, assistant_ids=[], credits=base(e)["credits"][:2])
+    with pytest.raises(NeedConfirm) as ex:
+        repo.save_ticket(db, no_assistant)
+    assert any("没有助理" in m for m in ex.value.messages)
+    big = base(e, ticket_no="B1", items=[{"category": "perm", "amount": 12000 * Y}],
+               credits=[{"employee_id": e["shop"], "category": "perm", "amount": 12000 * Y},
+                        {"employee_id": e["a1"], "category": "perm", "amount": 12000 * Y}],
+               pay_card=12000 * Y)
+    with pytest.raises(NeedConfirm, match="超过 1 万"):
+        repo.save_ticket(db, big)
+    repo.save_ticket(db, {**big, "confirmed": True})          # 确认后可以保存
+    short = base(e, ticket_no="S1", credits=[
+        {"employee_id": e["shop"], "category": "cut", "amount": 500 * Y},
+        {"employee_id": e["shop"], "category": "perm", "amount": 1000 * Y},
+        {"employee_id": e["a1"], "category": "cut", "amount": 500 * Y}])
+    with pytest.raises(NeedConfirm, match="烫发实收 1500，理发师一共只记了 1000"):
+        repo.save_ticket(db, short)
+    repo.save_ticket(db, {**no_assistant, "confirmed": True})
+
+
+def test_soft_delete_restore_and_logs(db):
+    e = mk(db)
+    tid, _ = repo.save_ticket(db, base(e), user="boss")
+    repo.save_ticket(db, base(e, items=[{"category": "cut", "amount": 500 * Y},
+                                        {"category": "perm", "amount": 1800 * Y}],
+                              credits=[{"employee_id": e["shop"], "category": "cut", "amount": 500 * Y},
+                                       {"employee_id": e["shop"], "category": "perm", "amount": 1800 * Y},
+                                       {"employee_id": e["a1"], "category": "cut", "amount": 500 * Y}],
+                              pay_card=2300 * Y), tid, user="boss")
+    repo.delete_ticket(db, tid, user="boss", reason="录重了")
+    p, s = people(db)
+    assert e["shop"] not in p and s["tickets"] == 0                 # 删除后不算业绩
+    assert repo.load_tickets(db, "2026-11-01", "2026-11-30", deleted=True)[0].id == tid
+    with pytest.raises(ValidationError, match="先恢复"):
+        repo.save_ticket(db, base(e), tid)
+    # 删除后同一个单号可以重新录；这时旧单子不能恢复
+    tid2, _ = repo.save_ticket(db, base(e))
+    with pytest.raises(ValidationError, match="已经被另一张单子用了"):
+        repo.restore_ticket(db, tid)
+    repo.delete_ticket(db, tid2)
+    repo.restore_ticket(db, tid, user="boss")
+    assert people(db)[1]["tickets"] == 1
+    logs = repo.ticket_logs(db, tid)
+    assert [l["action"] for l in logs] == ["restore", "delete", "update", "create"]
+    assert "项目：剪发 500、烫发 1500 → 剪发 500、烫发 1800" in logs[2]["detail"]
+    assert "员工 Sam：剪发 500、烫发 1500 → 剪发 500、烫发 1800" in logs[2]["detail"]
+    assert logs[1]["detail"] == "录重了" and logs[0]["username"] == "boss"
+
+
+def test_unique_names(db):
+    mk(db)
+    with pytest.raises(ValidationError, match="已经有一个"):
+        repo.create_employee(db, {"role": "assistant", "name": "莉莉"})
+    repo.create_product(db, {"name": "精华", "sale_price": 100})
+    with pytest.raises(ValidationError, match="已经有一个"):
+        repo.create_product(db, {"name": "精华", "sale_price": 100})
+    with pytest.raises(ValidationError, match="售价"):
+        repo.create_product(db, {"name": "发膜"})
+
+
+def test_stylist_without_tiers(db):
+    s = repo.create_employee(db, {"role": "stylist", "client_type": "shop", "name": "无阶梯",
+                                  "rates": {"tiers": []}})
+    ticket(db, items=[("cut", 50000 * Y)], credits=[(s, "cut", 50000 * Y)])
+    ticket(db, items=[("cut", 1000 * Y)], credits=[(s, "cut", 1000 * Y)])
+    p, _ = people(db)
+    assert p[s]["tier_comm"] == 0
+
+
+def test_migrate_v1_database(tmp_path):
+    """旧版数据库（单号 UNIQUE、没有 deleted_at）启动时自动升级，数据不丢。"""
+    import sqlite3
+    from salon import db as dbmod
+    path = tmp_path / "old.db"
+    old_schema = dbmod.SCHEMA.replace("ticket_no        TEXT NOT NULL,", "ticket_no        TEXT NOT NULL UNIQUE,")
+    old_schema = old_schema.replace("    note             TEXT,\n    deleted_at       TEXT              -- 软删除：有值 = 已删除，不算业绩\n", "    note             TEXT\n")
+    old_schema = old_schema.split("-- 单号只在")[0] + old_schema.split("CREATE INDEX IF NOT EXISTS idx_ticket_logs ON ticket_logs(ticket_id, id);")[1]
+    c = sqlite3.connect(path)
+    c.executescript(old_schema)
+    c.execute("INSERT INTO employees (id,name,role,client_type,pay_mode,active,created_at) "
+              "VALUES (1,'Sam','stylist','shop','commission',1,'x')")
+    c.execute("INSERT INTO tickets (id,ticket_no,biz_date,created_at,updated_at,is_regular,pay_card,pay_cash) "
+              "VALUES (1,'A1','2026-11-01','t','t',1,500,0)")
+    c.execute("INSERT INTO ticket_items (ticket_id,category,amount) VALUES (1,'cut',500)")
+    c.execute("INSERT INTO ticket_credits (ticket_id,employee_id,category,amount) VALUES (1,1,'cut',500)")
+    c.commit()
+    assert "deleted_at" not in {r[1] for r in c.execute("PRAGMA table_info(tickets)")}
+    c.close()
+    app = create_app({"TESTING": True, "DB_PATH": str(path), "SECRET_KEY": "x"})
+    with app.app_context():
+        d = get_db()
+        assert "deleted_at" in {r[1] for r in d.execute("PRAGMA table_info(tickets)")}
+        t = repo.get_ticket(d, 1)
+        assert t.items == [{"category": "cut", "amount": 500}] and len(t.credits) == 1
+        assert d.execute("PRAGMA foreign_key_check").fetchall() == []

@@ -61,4 +61,5 @@ def seed(db):
                 "products": products, "cards": cards, "pay_card": card_pay,
                 "pay_cash": total - card_pay, "head_employee_id": s, "head_category": head,
                 "is_regular": rnd.random() < 0.6, "gender": rnd.choice(["M", "F", "F"]),
-            })
+                "stylist_ids": [s], "assistant_ids": [a], "confirmed": True,
+            }, user="演示数据")
